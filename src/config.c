@@ -236,7 +236,7 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->ssd = (ButtonGeometry){46, 32, 6, 0, 0};
     cfg->csd_gtk3 = (ButtonGeometry){46, 46, 0, 0, 0};
     cfg->csd_gtk4 = (ButtonGeometry){46, 32, 0, 0, 0};
-    cfg->custom_csd = (ButtonGeometry){46, 34, 0, 0, 0};
+    cfg->custom_csd = (ButtonGeometry){36, 34, 0, 0, 0};
 
     parse_hex_color("#222224F5", &cfg->colors.card_bg);
     parse_hex_color("#FFFFFF24", &cfg->colors.card_border);

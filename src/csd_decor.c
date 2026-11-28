@@ -6,6 +6,7 @@
 #include <cairo/cairo.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -364,6 +365,120 @@ static CsdDecorEntry *alloc_entry(CsdDecorManager *mgr) {
     return NULL;
 }
 
+static int rgb_diff(unsigned long a, unsigned long b) {
+    int dr = abs((int)((a >> 16) & 0xff) - (int)((b >> 16) & 0xff));
+    int dg = abs((int)((a >> 8) & 0xff) - (int)((b >> 8) & 0xff));
+    int db = abs((int)(a & 0xff) - (int)(b & 0xff));
+    return dr + dg + db;
+}
+
+/* Measure the native caption button strip (Close / Max / Min spans) on client_win
+ * before child_win covers it, so we never overhang into adjacent toolbar icons. */
+static bool detect_native_button_strip(Display *dpy, Window client_win,
+                                       int client_w, int client_h,
+                                       int inset_r, int inset_t,
+                                       int *out_bw, int *out_roff) {
+    int scan_w = 180;
+    if (scan_w > client_w - inset_r - 40) scan_w = client_w - inset_r - 40;
+    int scan_h = 34;
+    if (scan_h > client_h - inset_t - 4) scan_h = client_h - inset_t - 4;
+    if (scan_w < 96 || scan_h < 22) return false;
+
+    int scan_x = client_w - inset_r - scan_w;
+    int scan_y = inset_t;
+    if (scan_x < 0 || scan_y < 0) return false;
+
+    x11_take_last_error();
+    XImage *im = XGetImage(dpy, client_win, scan_x, scan_y,
+                           (unsigned int)scan_w, (unsigned int)scan_h, AllPlanes, ZPixmap);
+    if (!im || x11_take_last_error() != 0) {
+        if (im) XDestroyImage(im);
+        return false;
+    }
+
+    int y0 = 6;
+    int y1 = scan_h - 4;
+    if (y1 > 28) y1 = 28;
+    int ref_x = scan_w - 4;
+    int mid_y = (y0 + y1) / 2;
+    unsigned long mid_bg = XGetPixel(im, ref_x, mid_y);
+
+    typedef struct { int x0; int x1; } Span;
+    Span spans[8];
+    int nspans = 0;
+    bool in_span = false;
+    int cur_x1 = 0;
+
+    for (int x = scan_w - 4; x >= 4; x--) {
+        bool active = false;
+        for (int y = y0; y <= y1; y++) {
+            unsigned long row_bg = XGetPixel(im, ref_x, y);
+            if (rgb_diff(row_bg, mid_bg) > 24) row_bg = mid_bg;
+            unsigned long px = XGetPixel(im, x, y);
+            if (rgb_diff(px, row_bg) > 22) {
+                active = true;
+                break;
+            }
+        }
+        if (active) {
+            if (!in_span) {
+                in_span = true;
+                cur_x1 = x;
+            }
+        } else if (in_span) {
+            in_span = false;
+            int w = cur_x1 - (x + 1) + 1;
+            if (w >= 6 && w <= 42 && nspans < 8) {
+                spans[nspans++] = (Span){x + 1, cur_x1};
+            }
+        }
+    }
+    if (in_span && nspans < 8) {
+        int w = cur_x1 - 5 + 1;
+        if (w >= 6 && w <= 42) {
+            spans[nspans++] = (Span){5, cur_x1};
+        }
+    }
+    XDestroyImage(im);
+
+    if (nspans < 3) return false;
+    /* Right-to-left: spans[0]=Close, spans[1]=Max, spans[2]=Min */
+    double c0 = 0.5 * (spans[0].x0 + spans[0].x1);
+    double c1 = 0.5 * (spans[1].x0 + spans[1].x1);
+    double c2 = 0.5 * (spans[2].x0 + spans[2].x1);
+    double p1 = c0 - c1;
+    double p2 = c1 - c2;
+    if (p1 < 22.0 || p1 > 52.0 || p2 < 22.0 || p2 > 52.0 || fabs(p1 - p2) > 5.0) {
+        return false;
+    }
+
+    int min_w = spans[2].x1 - spans[2].x0 + 1;
+    int pad = (min_w <= 16) ? 6 : 2;
+    int ow = (scan_w - spans[2].x0) + pad;
+    if (nspans >= 4) {
+        int mid_dist = scan_w - (spans[3].x1 + spans[2].x0) / 2;
+        int min_req = (scan_w - spans[2].x0) + 1;
+        if (mid_dist < ow) ow = (mid_dist > min_req) ? mid_dist : min_req;
+    }
+    if (ow < 84) ow = 84;
+    if (ow > 138) ow = 138;
+
+    int bw = ow / 3;
+    if (bw < 28) bw = 28;
+    if (bw > 46) bw = 46;
+    int roff = ow - 3 * bw;
+    if (roff < 0) roff = 0;
+    if (roff > 6 && bw < 46) {
+        bw += roff / 3;
+        if (bw > 46) bw = 46;
+        roff = ow - 3 * bw;
+        if (roff < 0) roff = 0;
+    }
+    *out_bw = bw;
+    *out_roff = roff;
+    return true;
+}
+
 static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
                             const AppConfig *cfg, Window active_win,
                             bool force_resample, bool debug) {
@@ -401,6 +516,41 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         }
     }
 
+    int det_bw = bw;
+    int det_roff = roff;
+    bool det_ok = false;
+    int det_attempts = e ? e->detect_attempts : 0;
+
+    if (!e) {
+        det_attempts = 1;
+        det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
+                                            info->client_rect.h, inset_r, inset_t,
+                                            &det_bw, &det_roff);
+    } else if (e->has_detected_geom) {
+        det_ok = true;
+        det_bw = e->det_bw;
+        det_roff = e->det_roff;
+    } else if (force_resample && e->detect_attempts < 2 && e->child_win != None) {
+        e->detect_attempts++;
+        det_attempts = e->detect_attempts;
+        XUnmapWindow(mgr->dpy, e->child_win);
+        XSync(mgr->dpy, False);
+        det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
+                                            info->client_rect.h, inset_r, inset_t,
+                                            &det_bw, &det_roff);
+        XMapRaised(mgr->dpy, e->child_win);
+    }
+
+    if (det_ok) {
+        int cfg_ow = 3 * bw + 2 * gap + roff;
+        int det_ow = 3 * det_bw + det_roff;
+        if (!info->has_explicit_profile || det_ow < cfg_ow) {
+            bw = det_bw;
+            roff = det_roff;
+            gap = 0;
+        }
+    }
+
     int ow = 3 * bw + 2 * gap + roff;
     int oh = bh;
     int ox = info->client_rect.w - inset_r - ow;
@@ -429,6 +579,10 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         e->gap = gap;
         e->right_off = roff;
         e->top_off = toff;
+        e->has_detected_geom = det_ok;
+        e->detect_attempts = det_attempts;
+        e->det_bw = det_bw;
+        e->det_roff = det_roff;
         e->is_maximized = info->is_maximized;
         e->is_focused = (info->win == active_win);
         e->hovered_btn = -1;
@@ -488,6 +642,11 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
     e->gap = gap;
     e->right_off = roff;
     e->top_off = toff;
+    if (det_ok && !e->has_detected_geom) {
+        e->has_detected_geom = true;
+        e->det_bw = det_bw;
+        e->det_roff = det_roff;
+    }
     e->is_focused = foc;
     e->is_maximized = info->is_maximized;
 

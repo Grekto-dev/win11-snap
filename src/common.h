@@ -68,6 +68,7 @@ typedef struct {
     bool has_net_frame;
     bool has_gtk_frame;
     bool has_win11_max_button_prop;
+    bool has_explicit_profile;
     bool wants_button_overlay;
     bool can_maximize;
     bool is_maximized;

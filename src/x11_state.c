@@ -467,6 +467,7 @@ bool x11_read_window_info(Display *dpy, Window root, const X11Atoms *atoms,
     /* Tier 2: Explicit [profile:<wm_class>], then SSD, then GTK_CSD, then fallback_custom_csd */
     ButtonGeometry bg = {0};
     const ClassProfile *prof = match_profile(cfg, out->wm_class);
+    out->has_explicit_profile = (prof != NULL);
     bool is_ssd = (out->has_net_frame && out->net_frame.top >= 16);
     if (prof) {
         if (!prof->enabled) return false;

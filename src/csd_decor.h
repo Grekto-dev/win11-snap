@@ -30,6 +30,11 @@ typedef struct {
     int right_off;
     int top_off;
 
+    bool has_detected_geom;
+    int detect_attempts;
+    int det_bw;
+    int det_roff;
+
     bool is_maximized;
     bool is_focused;
     int hovered_btn;
