@@ -31,9 +31,11 @@ typedef struct {
     int top_off;
 
     bool has_detected_geom;
+    bool det_has_left;
     int detect_attempts;
     int det_bw;
     int det_roff;
+    int det_left_limit;
 
     bool is_maximized;
     bool is_focused;

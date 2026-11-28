@@ -372,12 +372,33 @@ static int rgb_diff(unsigned long a, unsigned long b) {
     return dr + dg + db;
 }
 
+static void pack_ow_to_bw_roff(int ow, int *out_bw, int *out_roff) {
+    if (ow < 84) ow = 84;
+    if (ow > 138) ow = 138;
+    int bw = ow / 3;
+    if (bw < 28) bw = 28;
+    if (bw > 46) bw = 46;
+    int roff = ow - 3 * bw;
+    if (roff < 0) roff = 0;
+    if (roff > 6 && bw < 46) {
+        bw += roff / 3;
+        if (bw > 46) bw = 46;
+        roff = ow - 3 * bw;
+        if (roff < 0) roff = 0;
+    }
+    *out_bw = bw;
+    *out_roff = roff;
+}
+
 /* Measure the native caption button strip (Close / Max / Min spans) on client_win
- * before child_win covers it, so we never overhang into adjacent toolbar icons. */
+ * before child_win covers it, so we never leak outer button circles or hit toolbar icons. */
 static bool detect_native_button_strip(Display *dpy, Window client_win,
                                        int client_w, int client_h,
                                        int inset_r, int inset_t,
-                                       int *out_bw, int *out_roff) {
+                                       int *out_bw, int *out_roff,
+                                       bool *out_has_left, int *out_left_limit) {
+    *out_has_left = false;
+    *out_left_limit = 0;
     int scan_w = 180;
     if (scan_w > client_w - inset_r - 40) scan_w = client_w - inset_r - 40;
     int scan_h = 34;
@@ -396,9 +417,9 @@ static bool detect_native_button_strip(Display *dpy, Window client_win,
         return false;
     }
 
-    int y0 = 6;
+    int y0 = 5;
     int y1 = scan_h - 4;
-    if (y1 > 28) y1 = 28;
+    if (y1 > 29) y1 = 29;
     int ref_x = scan_w - 4;
     int mid_y = (y0 + y1) / 2;
     unsigned long mid_bg = XGetPixel(im, ref_x, mid_y);
@@ -413,9 +434,9 @@ static bool detect_native_button_strip(Display *dpy, Window client_win,
         bool active = false;
         for (int y = y0; y <= y1; y++) {
             unsigned long row_bg = XGetPixel(im, ref_x, y);
-            if (rgb_diff(row_bg, mid_bg) > 24) row_bg = mid_bg;
+            if (rgb_diff(row_bg, mid_bg) > 12) row_bg = mid_bg;
             unsigned long px = XGetPixel(im, x, y);
-            if (rgb_diff(px, row_bg) > 22) {
+            if (rgb_diff(px, row_bg) > 9) {
                 active = true;
                 break;
             }
@@ -453,29 +474,28 @@ static bool detect_native_button_strip(Display *dpy, Window client_win,
     }
 
     int min_w = spans[2].x1 - spans[2].x0 + 1;
-    int pad = (min_w <= 16) ? 6 : 2;
-    int ow = (scan_w - spans[2].x0) + pad;
-    if (nspans >= 4) {
-        int mid_dist = scan_w - (spans[3].x1 + spans[2].x0) / 2;
-        int min_req = (scan_w - spans[2].x0) + 1;
-        if (mid_dist < ow) ow = (mid_dist > min_req) ? mid_dist : min_req;
+    int min_req = (scan_w - spans[2].x0) + 2;
+    int ow;
+    if (min_w > 16) {
+        /* Circle/pill background already visible: add 3px anti-alias safety margin */
+        ow = (scan_w - spans[2].x0) + 3;
+    } else {
+        /* Only thin inner icon visible at rest: cover full button slot for hover circle */
+        double avg_pitch = 0.5 * (p1 + p2);
+        int half_slot = (int)(0.5 * avg_pitch + 0.5);
+        if (half_slot < 15) half_slot = 15;
+        ow = (int)(scan_w - c2 + 0.5) + half_slot;
+        if (ow < (scan_w - spans[2].x0) + 10) ow = (scan_w - spans[2].x0) + 10;
     }
-    if (ow < 84) ow = 84;
-    if (ow > 138) ow = 138;
 
-    int bw = ow / 3;
-    if (bw < 28) bw = 28;
-    if (bw > 46) bw = 46;
-    int roff = ow - 3 * bw;
-    if (roff < 0) roff = 0;
-    if (roff > 6 && bw < 46) {
-        bw += roff / 3;
-        if (bw > 46) bw = 46;
-        roff = ow - 3 * bw;
-        if (roff < 0) roff = 0;
+    if (nspans >= 4) {
+        int left_limit = (scan_w - spans[3].x1) - 3;
+        if (left_limit < min_req) left_limit = min_req;
+        *out_has_left = true;
+        *out_left_limit = left_limit;
+        if (ow > left_limit) ow = left_limit;
     }
-    *out_bw = bw;
-    *out_roff = roff;
+    pack_ow_to_bw_roff(ow, out_bw, out_roff);
     return true;
 }
 
@@ -518,6 +538,8 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
 
     int det_bw = bw;
     int det_roff = roff;
+    bool det_has_left = false;
+    int det_left_limit = 0;
     bool det_ok = false;
     int det_attempts = e ? e->detect_attempts : 0;
 
@@ -525,11 +547,14 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         det_attempts = 1;
         det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
                                             info->client_rect.h, inset_r, inset_t,
-                                            &det_bw, &det_roff);
+                                            &det_bw, &det_roff,
+                                            &det_has_left, &det_left_limit);
     } else if (e->has_detected_geom) {
         det_ok = true;
         det_bw = e->det_bw;
         det_roff = e->det_roff;
+        det_has_left = e->det_has_left;
+        det_left_limit = e->det_left_limit;
     } else if (force_resample && e->detect_attempts < 2 && e->child_win != None) {
         e->detect_attempts++;
         det_attempts = e->detect_attempts;
@@ -537,17 +562,22 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         XSync(mgr->dpy, False);
         det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
                                             info->client_rect.h, inset_r, inset_t,
-                                            &det_bw, &det_roff);
+                                            &det_bw, &det_roff,
+                                            &det_has_left, &det_left_limit);
         XMapRaised(mgr->dpy, e->child_win);
     }
 
     if (det_ok) {
-        int cfg_ow = 3 * bw + 2 * gap + roff;
-        int det_ow = 3 * det_bw + det_roff;
-        if (!info->has_explicit_profile || det_ow < cfg_ow) {
+        if (!info->has_explicit_profile) {
             bw = det_bw;
             roff = det_roff;
             gap = 0;
+        } else if (det_has_left && det_left_limit > 0) {
+            int cfg_ow = 3 * bw + 2 * gap + roff;
+            if (det_left_limit < cfg_ow) {
+                pack_ow_to_bw_roff(det_left_limit, &bw, &roff);
+                gap = 0;
+            }
         }
     }
 
@@ -580,9 +610,11 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         e->right_off = roff;
         e->top_off = toff;
         e->has_detected_geom = det_ok;
+        e->det_has_left = det_has_left;
         e->detect_attempts = det_attempts;
         e->det_bw = det_bw;
         e->det_roff = det_roff;
+        e->det_left_limit = det_left_limit;
         e->is_maximized = info->is_maximized;
         e->is_focused = (info->win == active_win);
         e->hovered_btn = -1;
@@ -644,8 +676,10 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
     e->top_off = toff;
     if (det_ok && !e->has_detected_geom) {
         e->has_detected_geom = true;
+        e->det_has_left = det_has_left;
         e->det_bw = det_bw;
         e->det_roff = det_roff;
+        e->det_left_limit = det_left_limit;
     }
     e->is_focused = foc;
     e->is_maximized = info->is_maximized;
