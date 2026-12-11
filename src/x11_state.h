@@ -32,6 +32,7 @@ typedef struct {
     Atom gtk_frame_extents;
     Atom motif_wm_hints;
     Atom win11_max_button;
+    Atom win11_snap_overlay;
     Atom wm_window_role;
     Atom gtk_hide_titlebar_when_maximized;
     Atom gtk_application_id;

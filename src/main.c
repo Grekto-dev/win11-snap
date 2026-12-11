@@ -3,6 +3,8 @@
 #include "common.h"
 #include "config.h"
 #include "csd_decor.h"
+#include "discover.h"
+#include "groups.h"
 #include "layouts.h"
 #include "popup.h"
 #include "snap.h"
@@ -48,7 +50,10 @@ static void print_usage(const char *prog) {
            "  --debug                  Log state transitions and geometry\n"
            "  --config <path>          Explicit config.ini path\n"
            "  --dump-windows           List all open client windows, their CSD/SSD kind, and max_btn_rect\n"
-           "  --learn-window           Interactive 2-click calibrator for custom CSD apps\n"
+           "  --learn-window           Interactive 2-click calibrator for custom CSD apps (legacy profiles)\n"
+           "  --probe-window           Measure the active (or --window) window's own caption buttons now\n"
+           "  --dump-learned           Print the caption-button geometry measured so far\n"
+           "  --forget-learned [cls]   Forget measured geometry (all, or one WM_CLASS)\n"
            "  --test-snap <L>:<Z>      Snap active (or --window) window to layout L zone Z and exit\n"
            "  --window <wid>           Hex or decimal window ID for --test-snap\n"
            "  --show-popup-at <X>,<Y>  Show popup at screen X,Y (for visual inspection) and exit\n"
@@ -88,6 +93,12 @@ typedef struct {
     SnapAssist assist;
     CsdDecorManager csd_decor;
     WindowInfo active;
+    Window focus_win;        /* the real _NET_ACTIVE_WINDOW (active may be a hovered window) */
+    unsigned disc_version;
+    Window hover_child;      /* small cache: root child under the pointer -> its client info */
+    WindowInfo hover_info;
+    uint64_t hover_at;
+    bool hover_ok;
     Window sub_win;
     Window sub_frame;
 
@@ -108,10 +119,12 @@ typedef struct {
     Rect drag_start_rect;
     int drag_press_x;
     int drag_press_y;
+    Window drag_press_top; /* top-level (frame) the button went down on; None: not a drag candidate */
     bool drag_top_bar_open;
     int drag_target_layout;
     int drag_target_zone;
     bool drag_target_max;
+    WorkArea drag_target_wa; /* monitor the drag preview was shown on (where the snap must land) */
     bool drag_drop_pending;
     uint64_t drag_drop_at;
 
@@ -131,10 +144,14 @@ typedef struct {
 } DaemonCtx;
 
 static const char *kind_to_str(const WindowInfo *info) {
-    if (info->kind == WIN_KIND_SSD) return "SSD";
-    if (info->kind == WIN_KIND_GTK_CSD) return "GTK_CSD";
+    if (info->kind == WIN_KIND_SSD) return "SSD(theme)";
+    if (info->kind == WIN_KIND_GTK_CSD) return info->has_learned_geom ? "GTK_CSD(measured)" : "GTK_CSD(theme)";
     if (info->kind == WIN_KIND_CUSTOM_CSD) {
-        return info->has_win11_max_button_prop ? "CUSTOM_CSD(_WIN11_MAX_BUTTON)" : "CUSTOM_CSD(profile/fallback)";
+        if (info->has_win11_max_button_prop) return "CUSTOM_CSD(_WIN11_MAX_BUTTON)";
+        if (info->overlay_exact) return "CUSTOM_CSD(measured, 3 boxes)";
+        if (info->has_learned_geom) return "CUSTOM_CSD(measured, partial)";
+        if (!info->max_btn_known) return "CUSTOM_CSD(not measured yet)";
+        return info->has_explicit_profile ? "CUSTOM_CSD(profile)" : "CUSTOM_CSD(fallback)";
     }
     return "NONE";
 }
@@ -152,6 +169,7 @@ static void update_subscriptions(DaemonCtx *ctx, Window new_win, Window new_fram
 
 static void refresh_active(DaemonCtx *ctx) {
     Window aw = x11_get_active_window(ctx->dpy, ctx->root, &ctx->atoms);
+    ctx->focus_win = aw;
     WindowInfo info;
     if (aw != None && x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, aw, &info)) {
         ctx->active = info;
@@ -216,7 +234,9 @@ static void sync_popup_zone_preview(DaemonCtx *ctx, uint64_t now) {
     }
 }
 
-static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int zone, uint64_t now) {
+/* wa_hint: the monitor the snap is aimed at (drag preview); NULL = the window's own monitor */
+static void execute_snap_and_assist_on(DaemonCtx *ctx, Window target, int lay, int zone,
+                                       const WorkArea *wa_hint, uint64_t now) {
     if (target == None || lay < 0 || lay >= MAX_LAYOUTS ||
         zone < 0 || zone >= ctx->layouts[lay].num_zones) {
         transition_idle(ctx, "invalid-snap-target");
@@ -227,8 +247,9 @@ static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int 
     if (before.win != target || !before.valid) {
         x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, target, &before);
     }
-    WorkArea wa = snap_pick_workarea(ctx->workareas, ctx->num_workareas,
-                                     before.valid ? before.max_btn_rect : (Rect){0, 0, 100, 100});
+    WorkArea wa = wa_hint ? *wa_hint
+                          : snap_pick_workarea(ctx->workareas, ctx->num_workareas,
+                                               before.valid ? before.max_btn_rect : (Rect){0, 0, 100, 100});
     Rect target_rect = layouts_compute_zone_rect(wa, ctx->layouts[lay].zones[zone], ctx->cfg.gap_px);
 
     popup_hide(&ctx->popup);
@@ -239,9 +260,7 @@ static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int 
         : NULL;
 
     /* Apply snap and run smooth 60 FPS cubic-bezier morph animation into the chosen zone */
-    snap_apply(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg,
-               ctx->workareas, ctx->num_workareas, ctx->layouts,
-               target, lay, zone, ctx->debug);
+    snap_apply_rect(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, wa, target_rect, target, ctx->debug);
     if (before.valid && ctx->cfg.enable_animations) {
         assist_animate_snap_transition(&ctx->assist, target, before.frame_win,
                                        before.frame_rect, target_rect, before_thumb);
@@ -260,7 +279,7 @@ static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int 
     if (ctx->cfg.enable_snap_assist &&
         assist_start_session(&ctx->assist, &ctx->atoms, &ctx->cfg,
                              ctx->workareas, ctx->num_workareas, ctx->layouts,
-                             lay, zone, target, now_ms(), ctx->debug)) {
+                             lay, zone, target, &wa, now_ms(), ctx->debug)) {
         ctx->state = STATE_SNAP_ASSIST;
         ctx->opened_by_hotkey = false;
         ctx->arm_deadline = 0;
@@ -273,6 +292,10 @@ static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int 
         transition_idle(ctx, "snap-completed-no-assist");
     }
     (void)now;
+}
+
+static void execute_snap_and_assist(DaemonCtx *ctx, Window target, int lay, int zone, uint64_t now) {
+    execute_snap_and_assist_on(ctx, target, lay, zone, NULL, now);
 }
 
 static void execute_vertical_half_snap(DaemonCtx *ctx, Window target, bool top_half) {
@@ -386,12 +409,19 @@ static void handle_directional_snap(DaemonCtx *ctx, int action) {
     }
 }
 
-static bool find_hovered_max_button_window(DaemonCtx *ctx, Window root_child, int px, int py, WindowInfo *out) {
+/* Resolve the client window whose top-right corner region is under the pointer.
+ * root_child is the top-level X window there (a Muffin frame, or the client itself). */
+static bool resolve_window_under(DaemonCtx *ctx, Window root_child, int px, int py, uint64_t now,
+                                 WindowInfo *out) {
     if (root_child == None || root_child == ctx->popup.win || root_child == ctx->assist.win) {
         return false;
     }
+    if (ctx->hover_child == root_child && now - ctx->hover_at < 400) {
+        if (ctx->hover_ok) *out = ctx->hover_info;
+        return ctx->hover_ok;
+    }
 
-    /* Fast spatial pre-filter (1 X11 call): Maximize buttons always live near the top bar of root_child */
+    /* Fast spatial pre-filter (1 X11 call): caption buttons always live near the top bar of root_child */
     Window r_ret = None;
     int gx = 0, gy = 0;
     unsigned int gw = 0, gh = 0, bw = 0, depth = 0;
@@ -400,13 +430,18 @@ static bool find_hovered_max_button_window(DaemonCtx *ctx, Window root_child, in
         x11_take_last_error() != 0 || gw < 120 || gh < 60) {
         return false;
     }
-    if (px < gx + (int)gw - 260 || px >= gx + (int)gw || py < gy || py >= gy + 110) {
+    if (px < gx + (int)gw - 300 || px >= gx + (int)gw || py < gy || py >= gy + 130) {
         return false;
     }
 
+    ctx->hover_child = root_child;
+    ctx->hover_at = now;
+    ctx->hover_ok = false;
+
     WindowInfo info;
-    if (x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, root_child, &info) &&
-        info.valid && rect_contains(info.max_btn_rect, px, py)) {
+    if (x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, root_child, &info) && info.valid) {
+        ctx->hover_info = info;
+        ctx->hover_ok = true;
         *out = info;
         return true;
     }
@@ -421,18 +456,64 @@ static bool find_hovered_max_button_window(DaemonCtx *ctx, Window root_child, in
         return false;
     }
     Window *list = (Window *)data;
-    bool found = false;
     for (unsigned long i = 0; i < nitems; i++) {
         if (x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, list[i], &info) &&
-            info.valid && (info.win == root_child || info.frame_win == root_child) &&
-            rect_contains(info.max_btn_rect, px, py)) {
+            info.valid && (info.win == root_child || info.frame_win == root_child)) {
+            ctx->hover_info = info;
+            ctx->hover_ok = true;
             *out = info;
-            found = true;
             break;
         }
     }
     XFree(data);
-    return found;
+    return ctx->hover_ok;
+}
+
+/* The managed client window whose top-level (frame, or itself when unframed) is root_child */
+static bool read_info_for_toplevel(DaemonCtx *ctx, Window root_child, WindowInfo *out) {
+    if (root_child == None) return false;
+    if (ctx->active.valid && (root_child == ctx->active.frame_win || root_child == ctx->active.win)) {
+        *out = ctx->active;
+        return true;
+    }
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *data = NULL;
+    x11_take_last_error();
+    if (XGetWindowProperty(ctx->dpy, ctx->root, ctx->atoms.net_client_list, 0, 512, False, XA_WINDOW,
+                           &actual_type, &actual_fmt, &nitems, &bytes_after, &data) != Success || !data) {
+        return false;
+    }
+    Window *list = (Window *)data;
+    Window client = None;
+    for (unsigned long i = 0; i < nitems && client == None; i++) {
+        if (list[i] == root_child) client = root_child;
+    }
+    if (client == None) {
+        Window r = None, parent = None, *children = NULL;
+        unsigned int nchildren = 0;
+        x11_take_last_error();
+        if (XQueryTree(ctx->dpy, root_child, &r, &parent, &children, &nchildren) &&
+            x11_take_last_error() == 0 && children) {
+            for (unsigned int c = 0; c < nchildren && client == None; c++) {
+                for (unsigned long i = 0; i < nitems; i++) {
+                    if (list[i] == children[c]) {
+                        client = children[c];
+                        break;
+                    }
+                }
+            }
+        }
+        if (children) XFree(children);
+    }
+    XFree(data);
+    return client != None &&
+           x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, client, out) && out->valid;
+}
+
+static bool hover_hits_max(const WindowInfo *info, int px, int py) {
+    return info->valid && info->max_btn_known && rect_contains(info->max_btn_rect, px, py);
 }
 
 static void finish_window_drag(DaemonCtx *ctx, uint64_t now) {
@@ -519,6 +600,7 @@ static void evaluate_pointer(DaemonCtx *ctx, uint64_t now) {
         }
 
         ctx->drag_top_bar_open = top_trigger;
+        ctx->drag_target_wa = wa;
         assist_update_drag_preview(&ctx->assist, wa, top_trigger, px, py, phantom_ptr,
                                    ctx->layouts, &ctx->cfg, &bar_l, &bar_z, now);
         if (bar_l >= 0 && bar_z >= 0) {
@@ -541,20 +623,30 @@ static void evaluate_pointer(DaemonCtx *ctx, uint64_t now) {
         return;
     }
 
+    if (ctx->state != STATE_IDLE || btn_down) {
+        /* While the popup is up its preview window takes the pointer, so apps show no hover */
+        discover_pointer(NULL, false, px, py, now);
+    }
+
     if (ctx->state == STATE_IDLE) {
         if (!btn_down) {
-            bool hit_active = ctx->active.valid &&
-                              rect_contains(ctx->active.max_btn_rect, px, py) &&
-                              (child == ctx->active.frame_win || child == ctx->active.win);
-            if (!hit_active && child != None &&
-                child != ctx->active.win && child != ctx->active.frame_win) {
-                WindowInfo hovered_win;
-                if (find_hovered_max_button_window(ctx, child, px, py, &hovered_win)) {
+            bool on_active = ctx->active.valid &&
+                             (child == ctx->active.frame_win || child == ctx->active.win);
+            bool hit_active = on_active && hover_hits_max(&ctx->active, px, py);
+            const WindowInfo *under = on_active ? &ctx->active : NULL;
+            WindowInfo hovered_win;
+            if (!on_active && child != None && resolve_window_under(ctx, child, px, py, now, &hovered_win)) {
+                if (hover_hits_max(&hovered_win, px, py)) {
                     ctx->active = hovered_win;
                     update_subscriptions(ctx, hovered_win.win, hovered_win.frame_win);
                     hit_active = true;
+                    under = &ctx->active;
+                } else {
+                    under = &hovered_win;
                 }
             }
+            /* Unknown / partly known windows: let discover.c watch the hover highlight */
+            discover_pointer(under, under && under->win == ctx->focus_win, px, py, now);
             if (hit_active) {
                 ctx->state = STATE_ARMED;
                 ctx->arm_deadline = now + (uint64_t)ctx->cfg.hover_delay_ms;
@@ -566,7 +658,7 @@ static void evaluate_pointer(DaemonCtx *ctx, uint64_t now) {
         }
     } else if (ctx->state == STATE_ARMED) {
         if (!ctx->active.valid || btn_down ||
-            !rect_contains(ctx->active.max_btn_rect, px, py) ||
+            !hover_hits_max(&ctx->active, px, py) ||
             (child != ctx->active.frame_win && child != ctx->active.win)) {
             transition_idle(ctx, btn_down ? "button-down" : "left-max-btn");
         }
@@ -750,6 +842,8 @@ static int compute_poll_timeout(const DaemonCtx *ctx, uint64_t now) {
         int dt = (ctx->leave_deadline > now) ? (int)(ctx->leave_deadline - now) : 0;
         if (t < 0 || dt < t) t = dt;
     }
+    int dd = discover_poll_timeout(now);
+    if (dd >= 0 && (t < 0 || dd < t)) t = dd;
     return t;
 }
 
@@ -829,15 +923,37 @@ static void handle_x11_event(DaemonCtx *ctx, XEvent *ev, uint64_t now) {
                 ctx->drag_target_layout = -1;
                 ctx->drag_target_zone = -1;
                 ctx->drag_target_max = false;
+                ctx->drag_press_top = None;
                 if (x11_query_pointer(ctx->dpy, ctx->root, &px, &py, &mask, &child)) {
                     ctx->drag_press_x = px;
                     ctx->drag_press_y = py;
-                    if (ctx->active.valid) {
-                        ctx->drag_start_rect = ctx->active.frame_rect;
+                    /* Click learning: which window (and was it our own overlay) got this press */
+                    WindowInfo pressed;
+                    const WindowInfo *pw = NULL;
+                    if (ctx->active.valid && (child == ctx->active.frame_win || child == ctx->active.win)) {
+                        pw = &ctx->active;
+                    } else if (resolve_window_under(ctx, child, px, py, now, &pressed)) {
+                        pw = &pressed;
+                    }
+                    bool on_overlay = pw && csd_decor_point_on_overlay(&ctx->csd_decor, pw->win,
+                                                                         px - pw->client_rect.x,
+                                                                         py - pw->client_rect.y);
+                    if (pw) {
+                        x11_select_window_events(ctx->dpy, pw->win, StructureNotifyMask | PropertyChangeMask);
+                    }
+                    discover_button_press(pw, on_overlay, px, py, now);
+                    /* Only the window under the press can be dragged by it. Comparing against
+                     * whichever window was active before made a plain click on another window
+                     * (raise, focus change) or a Snap Assist pick look like a drag. */
+                    WindowInfo top_info;
+                    if (!on_overlay && ctx->state == STATE_IDLE && child != ctx->popup.win &&
+                        child != ctx->assist.win && read_info_for_toplevel(ctx, child, &top_info)) {
+                        ctx->drag_press_top = child;
+                        ctx->drag_start_rect = top_info.frame_rect;
                     }
                     if (ctx->debug) {
-                        fprintf(stderr, "[drag] raw-btn1-press at (%d,%d) active=0x%lx start=(%d,%d,%d,%d)\n",
-                                px, py, (unsigned long)ctx->active.win,
+                        fprintf(stderr, "[drag] raw-btn1-press at (%d,%d) on=0x%lx start=(%d,%d,%d,%d)\n",
+                                px, py, (unsigned long)ctx->drag_press_top,
                                 ctx->drag_start_rect.x, ctx->drag_start_rect.y,
                                 ctx->drag_start_rect.w, ctx->drag_start_rect.h);
                     }
@@ -855,6 +971,10 @@ static void handle_x11_event(DaemonCtx *ctx, XEvent *ev, uint64_t now) {
                     }
                 }
             } else if (raw->evtype == XI_RawButtonRelease && raw->detail == 1) {
+                int rx = 0, ry = 0;
+                if (x11_query_pointer(ctx->dpy, ctx->root, &rx, &ry, NULL, NULL)) {
+                    discover_button_release(rx, ry, now);
+                }
                 finish_window_drag(ctx, now);
             } else if (raw->evtype == XI_RawKeyPress) {
                 KeyCode kc = (KeyCode)raw->detail;
@@ -1061,6 +1181,7 @@ static void handle_x11_event(DaemonCtx *ctx, XEvent *ev, uint64_t now) {
     if (ev->xany.window == ctx->root && ev->type == PropertyNotify) {
         Atom prop = ev->xproperty.atom;
         if (prop == ctx->atoms.net_active_window) {
+            discover_reload_if_changed();
             if (ctx->state != STATE_SNAP_ASSIST) {
                 transition_idle(ctx, "active-window-changed");
             }
@@ -1115,8 +1236,13 @@ static void handle_x11_event(DaemonCtx *ctx, XEvent *ev, uint64_t now) {
             if (ctx->active.win != None &&
                 x11_read_window_info(ctx->dpy, ctx->root, &ctx->atoms, &ctx->cfg, ctx->active.win, &updated)) {
                 bool drag_started_now = false;
+                int cur_x = 0, cur_y = 0;
                 if (ev->type == ConfigureNotify && ctx->state == STATE_IDLE && ctx->btn1_down &&
-                    ctx->cfg.drag_snap && updated.valid && updated.can_maximize) {
+                    !ctx->is_dragging_window && ctx->drag_press_top != None &&
+                    (updated.frame_win == ctx->drag_press_top || updated.win == ctx->drag_press_top) &&
+                    ctx->cfg.drag_snap && updated.valid && updated.can_maximize &&
+                    x11_query_pointer(ctx->dpy, ctx->root, &cur_x, &cur_y, NULL, NULL) &&
+                    (abs(cur_x - ctx->drag_press_x) >= 4 || abs(cur_y - ctx->drag_press_y) >= 4)) {
                     bool moved = (abs(updated.frame_rect.x - ctx->drag_start_rect.x) >= 6 ||
                                   abs(updated.frame_rect.y - ctx->drag_start_rect.y) >= 6);
                     bool same_sz = (abs(updated.frame_rect.w - ctx->drag_start_rect.w) <= 8 &&
@@ -1159,7 +1285,7 @@ static int run_dump_windows(DaemonCtx *ctx) {
         return 1;
     }
     Window *list = (Window *)data;
-    printf("%-10s %-28s %-30s %-22s %-22s\n",
+    printf("%-10s %-28s %-32s %-22s %-22s\n",
            "WID", "WM_CLASS", "KIND", "FRAME_RECT", "MAX_BTN_RECT");
     printf("----------------------------------------------------------------------------------------------------------------\n");
     for (unsigned long i = 0; i < nitems; i++) {
@@ -1168,9 +1294,13 @@ static int run_dump_windows(DaemonCtx *ctx) {
             char fr[32], mb[32];
             snprintf(fr, sizeof(fr), "%d,%d %dx%d",
                      info.frame_rect.x, info.frame_rect.y, info.frame_rect.w, info.frame_rect.h);
-            snprintf(mb, sizeof(mb), "%d,%d %dx%d",
-                     info.max_btn_rect.x, info.max_btn_rect.y, info.max_btn_rect.w, info.max_btn_rect.h);
-            printf("0x%08lx %-28s %-30s %-22s %-22s\n",
+            if (info.max_btn_known) {
+                snprintf(mb, sizeof(mb), "%d,%d %dx%d",
+                         info.max_btn_rect.x, info.max_btn_rect.y, info.max_btn_rect.w, info.max_btn_rect.h);
+            } else {
+                snprintf(mb, sizeof(mb), "-");
+            }
+            printf("0x%08lx %-28s %-32s %-22s %-22s\n",
                    (unsigned long)info.win, info.wm_class, kind_to_str(&info), fr, mb);
         }
     }
@@ -1332,6 +1462,10 @@ int main(int argc, char **argv) {
     bool debug = false;
     bool dump_windows = false;
     bool learn_window = false;
+    bool probe_window = false;
+    bool dump_learned = false;
+    bool forget_learned = false;
+    const char *forget_class = NULL;
     const char *explicit_cfg = NULL;
     const char *test_snap_arg = NULL;
     const char *window_arg = NULL;
@@ -1353,6 +1487,13 @@ int main(int argc, char **argv) {
             dump_windows = true;
         } else if (strcmp(argv[i], "--learn-window") == 0) {
             learn_window = true;
+        } else if (strcmp(argv[i], "--probe-window") == 0) {
+            probe_window = true;
+        } else if (strcmp(argv[i], "--dump-learned") == 0) {
+            dump_learned = true;
+        } else if (strcmp(argv[i], "--forget-learned") == 0) {
+            forget_learned = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') forget_class = argv[++i];
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             explicit_cfg = argv[++i];
         } else if (strcmp(argv[i], "--test-snap") == 0 && i + 1 < argc) {
@@ -1400,6 +1541,39 @@ int main(int argc, char **argv) {
     ctx.cfg.dpi_scale = x11_get_dpi_scale(ctx.dpy, ctx.root, &ctx.atoms);
     layouts_build(ctx.cfg.ratio_split, ctx.layouts);
     x11_refresh_workareas(ctx.dpy, ctx.root, &ctx.atoms, ctx.workareas, &ctx.num_workareas);
+    discover_init(ctx.dpy, ctx.root, &ctx.atoms, ctx.cfg.dpi_scale, debug);
+    groups_init(ctx.dpy, debug);
+    discover_set_enabled(ctx.cfg.discovery);
+    ctx.disc_version = discover_version();
+
+    if (dump_learned) {
+        discover_dump(stdout);
+        XCloseDisplay(ctx.dpy);
+        return 0;
+    }
+
+    if (forget_learned) {
+        char low[64] = "";
+        if (forget_class) {
+            size_t li = 0;
+            for (; li + 1 < sizeof(low) && forget_class[li]; li++) {
+                low[li] = (char)tolower((unsigned char)forget_class[li]);
+            }
+            low[li] = '\0';
+        }
+        int n = discover_forget(forget_class ? low : NULL);
+        printf("%d registro(s) esquecido(s). O daemon mede de novo com o uso.\n", n);
+        XCloseDisplay(ctx.dpy);
+        return 0;
+    }
+
+    if (probe_window) {
+        Window target = window_arg ? (Window)strtoul(window_arg, NULL, 0)
+                                   : x11_get_active_window(ctx.dpy, ctx.root, &ctx.atoms);
+        int rc = discover_probe_window(&ctx.cfg, target);
+        XCloseDisplay(ctx.dpy);
+        return rc;
+    }
 
     if (dump_windows) {
         int rc = run_dump_windows(&ctx);
@@ -1528,6 +1702,10 @@ int main(int argc, char **argv) {
             transition_idle(&ctx, "config-reload");
             config_load(&ctx.cfg, ctx.explicit_cfg);
             ctx.cfg.dpi_scale = x11_get_dpi_scale(ctx.dpy, ctx.root, &ctx.atoms);
+            discover_set_enabled(ctx.cfg.discovery);
+            discover_reload_if_changed();
+            ctx.hover_child = None;
+            refresh_active(&ctx);
             layouts_build(ctx.cfg.ratio_split, ctx.layouts);
             grab_all_shortcuts(&ctx);
             popup_destroy(&ctx.popup);
@@ -1557,7 +1735,8 @@ int main(int argc, char **argv) {
                 snap_set_maximized(ctx.dpy, ctx.root, &ctx.atoms, dw, true);
                 schedule_csd_resync(&ctx, now);
             } else if (ctx.drag_target_layout >= 0 && ctx.drag_target_zone >= 0 && dw != None) {
-                execute_snap_and_assist(&ctx, dw, ctx.drag_target_layout, ctx.drag_target_zone, now);
+                execute_snap_and_assist_on(&ctx, dw, ctx.drag_target_layout, ctx.drag_target_zone,
+                                           &ctx.drag_target_wa, now);
             } else if (dw != None && ctx.cfg.drag_snap && ctx.cfg.enable_snap_assist) {
                 /* Check if Muffin edge-tiling snapped dw to a half or quadrant on release */
                 WindowInfo dinfo;
@@ -1580,7 +1759,7 @@ int main(int argc, char **argv) {
                     if (matched_l >= 0 &&
                         assist_start_session(&ctx.assist, &ctx.atoms, &ctx.cfg,
                                              ctx.workareas, ctx.num_workareas, ctx.layouts,
-                                             matched_l, matched_z, dw, now, ctx.debug)) {
+                                             matched_l, matched_z, dw, &dwa, now, ctx.debug)) {
                         ctx.state = STATE_SNAP_ASSIST;
                     }
                 }
@@ -1594,6 +1773,22 @@ int main(int argc, char **argv) {
 
         if (ctx.assist.visible && ctx.assist.anim_active) {
             assist_tick_animation(&ctx.assist, now);
+            now = now_ms();
+        }
+
+        /* Hover / click measurements; when something new was learned, apply it right away */
+        discover_tick(now);
+        if (discover_version() != ctx.disc_version) {
+            ctx.disc_version = discover_version();
+            ctx.hover_child = None;
+            if (ctx.active.win != None) {
+                WindowInfo updated;
+                if (x11_read_window_info(ctx.dpy, ctx.root, &ctx.atoms, &ctx.cfg, ctx.active.win, &updated)) {
+                    ctx.active = updated;
+                }
+            }
+            csd_decor_sync_all(&ctx.csd_decor, &ctx.atoms, &ctx.cfg, ctx.focus_win, true, ctx.debug);
+            if (ctx.state == STATE_IDLE) evaluate_pointer(&ctx, now);
             now = now_ms();
         }
 
@@ -1622,8 +1817,7 @@ int main(int argc, char **argv) {
             if (x11_query_pointer(ctx.dpy, ctx.root, &px, &py, &mask, &child)) {
                 btn_down = (mask & (Button1Mask | Button2Mask | Button3Mask | Button4Mask | Button5Mask)) != 0;
             }
-            if (ctx.active.valid && !btn_down &&
-                rect_contains(ctx.active.max_btn_rect, px, py) &&
+            if (!btn_down && hover_hits_max(&ctx.active, px, py) &&
                 (child == ctx.active.frame_win || child == ctx.active.win)) {
                 WorkArea wa = snap_pick_workarea(ctx.workareas, ctx.num_workareas, ctx.active.max_btn_rect);
                 popup_show(&ctx.popup, ctx.active.max_btn_rect, wa, &ctx.cfg, ctx.layouts);
@@ -1642,6 +1836,7 @@ int main(int argc, char **argv) {
 
         if (ctx.state == STATE_POPUP_VISIBLE && ctx.leave_deadline > 0 && now >= ctx.leave_deadline) {
             transition_idle(&ctx, "grace-timeout");
+            evaluate_pointer(&ctx, now_ms());
         }
 
         if (XPending(ctx.dpy) > 0) continue;
@@ -1651,6 +1846,7 @@ int main(int argc, char **argv) {
     }
 
     transition_idle(&ctx, "shutdown");
+    discover_shutdown();
     csd_decor_cleanup_all(&ctx.csd_decor);
     assist_destroy(&ctx.assist);
     popup_destroy(&ctx.popup);

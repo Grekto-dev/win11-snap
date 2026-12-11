@@ -5,7 +5,7 @@ CFLAGS  += $(shell pkg-config --cflags $(PKGS))
 LDFLAGS := $(shell pkg-config --libs $(PKGS)) -lm -ldl
 
 TARGET  := win11-snapd
-SRCS    := src/main.c src/config.c src/layouts.c src/x11_state.c src/snap.c src/popup.c src/csd_decor.c src/assist.c
+SRCS    := src/main.c src/config.c src/layouts.c src/x11_state.c src/snap.c src/popup.c src/csd_decor.c src/assist.c src/discover.c src/groups.c
 OBJS    := $(SRCS:.c=.o)
 
 PREFIX_BIN        := $(HOME)/.local/bin
@@ -17,15 +17,21 @@ PREFIX_EXTENSIONS := $(HOME)/.local/share/cinnamon/extensions
 EXT_UUID          := win11-snap@pedro
 THEME_NAME        := Mint-Y-Dark-Aqua-Win11
 
-.PHONY: all clean install uninstall
+.PHONY: all clean install uninstall test
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-src/%.o: src/%.c src/common.h
+src/%.o: src/%.c $(wildcard src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+test: tests/test_discover
+	./tests/test_discover
+
+tests/test_discover: tests/test_discover.c src/discover.c src/discover.h src/common.h
+	$(CC) $(CFLAGS) -DDISCOVER_PURE_ONLY -o $@ tests/test_discover.c src/discover.c -lm
 
 install: all
 	-systemctl --user disable --now win11-snapd.service 2>/dev/null || true

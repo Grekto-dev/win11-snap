@@ -6,6 +6,7 @@
 
 #define MAX_CSD_DECORS 32
 #define CORNER_SAMPLE_SZ 10
+#define MAX_ROW_SAMPLES 128
 
 typedef struct {
     bool in_use;
@@ -24,11 +25,12 @@ typedef struct {
     int w;
     int h;
 
-    int bw;
-    int bh;
-    int gap;
-    int right_off;
-    int top_off;
+    /* Per-button boxes (min / max / close), relative to child_win */
+    Rect box[3];
+    int icon_w[3];
+    bool exact;          /* boxes were measured by discover.c (not guessed from a profile) */
+    bool round_hot;      /* detached boxes: hover highlight gets rounded corners */
+    bool touches_corner; /* child reaches the window's top-right corner */
 
     bool has_detected_geom;
     bool det_has_left;
@@ -46,6 +48,8 @@ typedef struct {
     unsigned long bg_pixel;
     double bg_r, bg_g, bg_b;
     double bot_r, bot_g, bot_b;
+    int num_rows; /* per-row title bar colours (vertical gradients), 0 = flat */
+    uint32_t row_px[MAX_ROW_SAMPLES];
 
     bool has_corner_tl;
     uint32_t corner_tl[CORNER_SAMPLE_SZ][CORNER_SAMPLE_SZ];
@@ -63,6 +67,8 @@ void csd_decor_sync_all(CsdDecorManager *mgr, const X11Atoms *atoms,
                         const AppConfig *cfg, Window active_win,
                         bool force_resample, bool debug);
 bool csd_decor_is_our_child(const CsdDecorManager *mgr, Window w, Window *out_client);
+/* cx,cy are relative to the client window */
+bool csd_decor_point_on_overlay(const CsdDecorManager *mgr, Window client_win, int cx, int cy);
 bool csd_decor_handle_event(CsdDecorManager *mgr, const X11Atoms *atoms,
                             const AppConfig *cfg, Window active_win,
                             const XEvent *ev, bool *out_cancel_snap_popup,

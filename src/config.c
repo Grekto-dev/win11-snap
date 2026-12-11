@@ -94,6 +94,8 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key, const
         else if (strcmp(key, "ratio_split") == 0) {
             double r = atof(val);
             if (r >= 0.55 && r <= 0.85) cfg->ratio_split = r;
+        } else if (strcmp(key, "discovery") == 0) {
+            cfg->discovery = parse_bool(val, cfg->discovery);
         } else if (strcmp(key, "fallback_custom_csd") == 0) {
             cfg->fallback_custom_csd = parse_bool(val, cfg->fallback_custom_csd);
         } else if (strcmp(key, "decorate_custom_csd") == 0) {
@@ -211,6 +213,7 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->motion_throttle_ms = 30;
     cfg->gap_px = 0;
     cfg->ratio_split = 0.70;
+    cfg->discovery = true;
     cfg->fallback_custom_csd = true;
     cfg->decorate_custom_csd = true;
     cfg->hotkey_super_z = true;

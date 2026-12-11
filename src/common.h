@@ -70,6 +70,11 @@ typedef struct {
     bool has_win11_max_button_prop;
     bool has_explicit_profile;
     bool wants_button_overlay;
+    bool max_btn_known;     /* max_btn_rect is a real button, not just a popup anchor */
+    bool has_learned_geom;  /* max_btn_rect was measured (discover.c) */
+    bool overlay_exact;     /* btn_rects holds three hover-measured boxes */
+    bool needs_discovery;   /* still worth measuring this window */
+    Rect btn_rects[3];      /* min / max / close in root coordinates */
     bool can_maximize;
     bool is_maximized;
     bool is_fullscreen;
@@ -124,6 +129,7 @@ typedef struct {
     int gap_px;
     double ratio_split;
 
+    bool discovery;
     bool fallback_custom_csd;
     bool decorate_custom_csd;
     bool hotkey_super_z;

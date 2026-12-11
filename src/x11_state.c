@@ -1,4 +1,5 @@
 #include "x11_state.h"
+#include "discover.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -56,6 +57,7 @@ void x11_init_atoms(Display *dpy, X11Atoms *a) {
     a->gtk_frame_extents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
     a->motif_wm_hints = XInternAtom(dpy, "_MOTIF_WM_HINTS", False);
     a->win11_max_button = XInternAtom(dpy, "_WIN11_MAX_BUTTON", False);
+    a->win11_snap_overlay = XInternAtom(dpy, "_WIN11_SNAP_OVERLAY", False);
     a->wm_window_role = XInternAtom(dpy, "WM_WINDOW_ROLE", False);
     a->gtk_hide_titlebar_when_maximized = XInternAtom(dpy, "_GTK_HIDE_TITLEBAR_WHEN_MAXIMIZED", False);
     a->gtk_application_id = XInternAtom(dpy, "_GTK_APPLICATION_ID", False);
@@ -453,6 +455,7 @@ bool x11_read_window_info(Display *dpy, Window root, const X11Atoms *atoms,
         mb[2] >= 12 && mb[2] <= 200 && mb[3] >= 12 && mb[3] <= 120) {
         out->kind = WIN_KIND_CUSTOM_CSD;
         out->has_win11_max_button_prop = true;
+        out->max_btn_known = true;
         out->wants_button_overlay = false;
         out->max_btn_rect = (Rect){
             abs_x + (int)mb[0],
@@ -464,25 +467,38 @@ bool x11_read_window_info(Display *dpy, Window root, const X11Atoms *atoms,
         return true;
     }
 
-    /* Tier 2: Explicit [profile:<wm_class>], then SSD, then GTK_CSD, then fallback_custom_csd */
+    /* Tier 2: geometry built by the theme (SSD frame, GTK header bar), measured by
+     * discover.c, or - only with discovery off - guessed from [profile:*] / [custom_csd]. */
     ButtonGeometry bg = {0};
     const ClassProfile *prof = match_profile(cfg, out->wm_class);
     out->has_explicit_profile = (prof != NULL);
     bool is_ssd = (out->has_net_frame && out->net_frame.top >= 16);
-    if (prof) {
-        if (!prof->enabled) return false;
-        out->kind = is_ssd ? WIN_KIND_SSD : WIN_KIND_CUSTOM_CSD;
-        bg = prof->geom;
-        out->wants_button_overlay = (out->kind == WIN_KIND_CUSTOM_CSD) &&
-                                    cfg->decorate_custom_csd && prof->overlay_buttons;
-    } else if (is_ssd) {
+    bool is_gtk = !is_ssd && out->has_gtk_frame && !is_chromium_or_electron_csd(dpy, win, atoms);
+    bool have_geom = true;
+    bool measurable = false;
+    if (prof && !prof->enabled) return false;
+
+    if (is_ssd) {
         out->kind = WIN_KIND_SSD;
-        bg = cfg->ssd;
-        out->wants_button_overlay = false;
-    } else if (out->has_gtk_frame && !is_chromium_or_electron_csd(dpy, win, atoms)) {
+        bg = prof ? prof->geom : cfg->ssd;
+    } else if (cfg->discovery) {
+        if (!is_gtk && !prof && !cfg->fallback_custom_csd) return false;
+        out->kind = is_gtk ? WIN_KIND_GTK_CSD : WIN_KIND_CUSTOM_CSD;
+        measurable = true;
+        if (prof) {
+            bg = prof->geom; /* provisional hit area only, never painted */
+        } else if (is_gtk) {
+            bg = cfg->csd_gtk3;
+        } else {
+            have_geom = false;
+        }
+    } else if (prof) {
+        out->kind = WIN_KIND_CUSTOM_CSD;
+        bg = prof->geom;
+        out->wants_button_overlay = cfg->decorate_custom_csd && prof->overlay_buttons;
+    } else if (is_gtk) {
         out->kind = WIN_KIND_GTK_CSD;
         bg = cfg->csd_gtk3;
-        out->wants_button_overlay = false;
     } else if (cfg->fallback_custom_csd) {
         out->kind = WIN_KIND_CUSTOM_CSD;
         bg = cfg->custom_csd;
@@ -496,20 +512,39 @@ bool x11_read_window_info(Display *dpy, Window root, const X11Atoms *atoms,
     if (max_idx < 0) return false;
 
     int s = cfg->dpi_scale < 1 ? 1 : cfg->dpi_scale;
-    int bw_px = bg.button_width * s;
-    int bh_px = bg.button_height * s;
-    int gap_px = bg.button_gap * s;
-    int right_px = bg.right_offset * s;
-    int top_px = bg.top_offset * s;
+    int fr_right = out->frame_rect.x + out->frame_rect.w;
+    if (have_geom) {
+        int bw_px = bg.button_width * s;
+        int bh_px = bg.button_height * s;
+        int gap_px = bg.button_gap * s;
+        int btn_right = fr_right - bg.right_offset * s - max_idx * (bw_px + gap_px);
+        out->max_btn_rect = (Rect){btn_right - bw_px, out->frame_rect.y + bg.top_offset * s, bw_px, bh_px};
+        out->max_btn_known = true;
+    } else {
+        /* Unknown: only an anchor for the Super+Z popup; hovering never arms on it */
+        out->max_btn_rect = (Rect){fr_right - 92 * s, out->frame_rect.y, 46 * s, 32 * s};
+        out->max_btn_known = false;
+    }
 
-    int btn_right = out->frame_rect.x + out->frame_rect.w - right_px
-                  - max_idx * (bw_px + gap_px);
-    out->max_btn_rect = (Rect){
-        btn_right - bw_px,
-        out->frame_rect.y + top_px,
-        bw_px,
-        bh_px
-    };
+    if (measurable) {
+        const DiscRecord *rec = discover_lookup(out->wm_class, out->is_maximized);
+        bool paint_ok = !is_gtk && cfg->decorate_custom_csd && (!prof || prof->overlay_buttons);
+        if (rec && rec->max_known) {
+            const DiscBox *b = &rec->btn[DISC_BTN_MAX];
+            out->max_btn_rect = (Rect){fr_right - b->roff - b->w, out->frame_rect.y + b->top, b->w, b->h};
+            out->max_btn_known = true;
+            out->has_learned_geom = true;
+        }
+        if (rec && rec->complete) {
+            for (int k = 0; k < 3; k++) {
+                const DiscBox *b = &rec->btn[k];
+                out->btn_rects[k] = (Rect){fr_right - b->roff - b->w, out->frame_rect.y + b->top, b->w, b->h};
+            }
+            out->overlay_exact = true;
+            out->wants_button_overlay = paint_ok;
+        }
+        out->needs_discovery = paint_ok ? !(rec && rec->complete) : !(rec && rec->max_known);
+    }
     out->valid = true;
     return true;
 }

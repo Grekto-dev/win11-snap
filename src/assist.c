@@ -1,4 +1,5 @@
 #include "assist.h"
+#include "groups.h"
 #include "layouts.h"
 #include "snap.h"
 
@@ -1115,6 +1116,10 @@ bool assist_start_custom_layout(SnapAssist *sa, const X11Atoms *atoms, const App
         };
         sa->zone_filled[z] = (z == snapped_zone_idx);
     }
+    sa->group_first = snapped_win;
+    sa->group_first_rect = abs_zones[snapped_zone_idx];
+    sa->group_id = 0;
+    groups_forget_window(snapped_win);
     sa->current_zone = find_first_unfilled_zone(sa);
     if (sa->current_zone < 0) return false;
 
@@ -1215,7 +1220,8 @@ bool assist_start_session(SnapAssist *sa, const X11Atoms *atoms, const AppConfig
                           const WorkArea workareas[MAX_MONITORS], int num_workareas,
                           const SnapLayout layouts[MAX_LAYOUTS],
                           int layout_idx, int snapped_zone_idx,
-                          Window snapped_win, uint64_t now_ms, bool debug) {
+                          Window snapped_win, const WorkArea *wa_hint,
+                          uint64_t now_ms, bool debug) {
     if (layout_idx < 0 || layout_idx >= MAX_LAYOUTS) return false;
     const SnapLayout *lay = &layouts[layout_idx];
     if (snapped_zone_idx < 0 || snapped_zone_idx >= lay->num_zones || lay->num_zones < 2) {
@@ -1226,7 +1232,9 @@ bool assist_start_session(SnapAssist *sa, const X11Atoms *atoms, const AppConfig
     if (!x11_read_window_info(sa->dpy, sa->root, atoms, cfg, snapped_win, &snapped_info)) {
         return false;
     }
-    WorkArea wa = snap_pick_workarea(workareas, num_workareas, snapped_info.frame_rect);
+    /* The monitor the snap was aimed at; the window's own rect can still be the old one here
+     * (the window manager applies the move asynchronously) */
+    WorkArea wa = wa_hint ? *wa_hint : snap_pick_workarea(workareas, num_workareas, snapped_info.frame_rect);
 
     Rect abs_zones[MAX_ZONES];
     for (int z = 0; z < lay->num_zones; z++) {
@@ -1664,6 +1672,12 @@ bool assist_select_card_index(SnapAssist *sa, const X11Atoms *atoms, const AppCo
     /* Activate & snap the selected candidate window into current_zone */
     activate_and_raise_window(sa->dpy, sa->root, atoms, target_win);
     snap_apply_rect(sa->dpy, sa->root, atoms, cfg, sa->wa, target_screen_rect, target_win, debug);
+
+    /* Windows 11 snap group: the session's first window and every pick */
+    if (sa->group_id == 0) {
+        sa->group_id = groups_create(sa->wa, sa->group_first, sa->group_first_rect);
+    }
+    groups_add(sa->group_id, target_win, target_screen_rect);
 
     /* Animate card expanding smoothly into the quadrant */
     if (cfg->enable_animations) {

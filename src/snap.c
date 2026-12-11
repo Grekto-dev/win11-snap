@@ -1,4 +1,5 @@
 #include "snap.h"
+#include "groups.h"
 #include "layouts.h"
 
 #include <X11/Xatom.h>
@@ -25,8 +26,8 @@ WorkArea snap_pick_workarea(const WorkArea was[MAX_MONITORS], int count, Rect re
             return was[i];
         }
     }
-    long best_area = -1;
-    int best_idx = 0;
+    long best_area = 0;
+    int best_idx = -1;
     for (int i = 0; i < count; i++) {
         int ix0 = ref_rect.x > was[i].x ? ref_rect.x : was[i].x;
         int iy0 = ref_rect.y > was[i].y ? ref_rect.y : was[i].y;
@@ -35,6 +36,20 @@ WorkArea snap_pick_workarea(const WorkArea was[MAX_MONITORS], int count, Rect re
         long area = (ix1 > ix0 && iy1 > iy0) ? (long)(ix1 - ix0) * (long)(iy1 - iy0) : 0;
         if (area > best_area) {
             best_area = area;
+            best_idx = i;
+        }
+    }
+    if (best_idx >= 0) return was[best_idx];
+    /* Entirely off screen (e.g. a window hanging past the right edge): the nearest monitor,
+     * not simply the first one */
+    long best_d = -1;
+    best_idx = 0;
+    for (int i = 0; i < count; i++) {
+        long dx = cx < was[i].x ? was[i].x - cx : (cx >= was[i].x + was[i].w ? cx - (was[i].x + was[i].w - 1) : 0);
+        long dy = cy < was[i].y ? was[i].y - cy : (cy >= was[i].y + was[i].h ? cy - (was[i].y + was[i].h - 1) : 0);
+        long d = dx * dx + dy * dy;
+        if (best_d < 0 || d < best_d) {
+            best_d = d;
             best_idx = i;
         }
     }
@@ -140,6 +155,9 @@ bool snap_apply_rect(Display *dpy, Window root, const X11Atoms *atoms,
         }
         return false;
     }
+
+    /* Re-snapped on its own: it leaves its snap group (Snap Assist adds it back if it is a pick) */
+    groups_forget_window(target_win);
 
     bool was_max = window_has_maximized_state(dpy, target_win, atoms);
     if (was_max) {

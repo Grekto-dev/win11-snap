@@ -48,6 +48,10 @@ typedef struct {
     int num_zones;
     Rect zone_rects[MAX_ZONES];
     bool zone_filled[MAX_ZONES];
+    /* Snap group being formed by this session (the window it opened for + each pick) */
+    Window group_first;
+    Rect group_first_rect;
+    uint32_t group_id;
     int current_zone;
 
     /* Windows 11 Top Snap Bar (shown when dragging a window to top-center) */
@@ -105,7 +109,8 @@ bool assist_start_session(SnapAssist *sa, const X11Atoms *atoms, const AppConfig
                           const WorkArea workareas[MAX_MONITORS], int num_workareas,
                           const SnapLayout layouts[MAX_LAYOUTS],
                           int layout_idx, int snapped_zone_idx,
-                          Window snapped_win, uint64_t now_ms, bool debug);
+                          Window snapped_win, const WorkArea *wa_hint,
+                          uint64_t now_ms, bool debug);
 
 /* Start Snap Assist with explicit screen-space zone rects (e.g. top/bottom half) */
 bool assist_start_custom_layout(SnapAssist *sa, const X11Atoms *atoms, const AppConfig *cfg,

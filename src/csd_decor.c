@@ -1,4 +1,5 @@
 #include "csd_decor.h"
+#include "discover.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -134,6 +135,24 @@ static void sample_titlebar_colors(Display *dpy, CsdDecorEntry *e, bool child_ma
     }
     if (im_bot) XDestroyImage(im_bot);
 
+    /* One pixel per row next to the buttons, so vertical gradients and separator lines
+     * continue seamlessly across the overlay */
+    e->num_rows = 0;
+    if (e->colors_sampled && e->h > 0 && e->h <= MAX_ROW_SAMPLES) {
+        x11_take_last_error();
+        XImage *im_col = XGetImage(dpy, e->client_win, sx, e->y, 1, (unsigned int)e->h, AllPlanes, ZPixmap);
+        if (im_col && x11_take_last_error() == 0) {
+            bool ok = true;
+            for (int y = 0; y < e->h; y++) {
+                unsigned long p = XGetPixel(im_col, 0, y);
+                if (e->depth == 32 && ((p >> 24) & 0xff) < 200) ok = false;
+                e->row_px[y] = (uint32_t)p;
+            }
+            if (ok) e->num_rows = e->h;
+        }
+        if (im_col) XDestroyImage(im_col);
+    }
+
     if (!e->colors_sampled) {
         e->bg_pixel = 0xff18181bUL;
         e->bg_r = e->bot_r = 24.0 / 255.0;
@@ -168,7 +187,8 @@ static void sample_titlebar_colors(Display *dpy, CsdDecorEntry *e, bool child_ma
 }
 
 static void apply_unmaximized_top_right_corner(CsdDecorEntry *e, cairo_surface_t *img) {
-    if (e->is_maximized || !e->has_corner_tl || e->w < CORNER_SAMPLE_SZ || e->h < CORNER_SAMPLE_SZ) {
+    if (e->is_maximized || !e->touches_corner || !e->has_corner_tl ||
+        e->w < CORNER_SAMPLE_SZ || e->h < CORNER_SAMPLE_SZ) {
         return;
     }
     cairo_surface_flush(img);
@@ -221,7 +241,14 @@ static void draw_entry(CsdDecorManager *mgr, CsdDecorEntry *e) {
     cairo_set_source_rgb(cr, e->bg_r, e->bg_g, e->bg_b);
     cairo_paint(cr);
 
-    if (e->h >= 4) {
+    if (e->num_rows == e->h) {
+        for (int y = 0; y < e->h; y++) {
+            uint32_t p = e->row_px[y];
+            cairo_set_source_rgb(cr, ((p >> 16) & 0xff) / 255.0, ((p >> 8) & 0xff) / 255.0, (p & 0xff) / 255.0);
+            cairo_rectangle(cr, 0, y, e->w, 1);
+            cairo_fill(cr);
+        }
+    } else if (e->h >= 4) {
         cairo_set_source_rgb(cr, e->bot_r, e->bot_g, e->bot_b);
         cairo_rectangle(cr, 0, e->h - 1, e->w, 1);
         cairo_fill(cr);
@@ -230,14 +257,12 @@ static void draw_entry(CsdDecorManager *mgr, CsdDecorEntry *e) {
     double lum = 0.299 * e->bg_r + 0.587 * e->bg_g + 0.114 * e->bg_b;
     bool light_bg = (lum > 0.55);
 
-    int step = e->bw + e->gap;
     for (int b = 0; b < 3; b++) {
-        int bx = b * step;
-        int bw = (b == 2) ? (e->w - bx) : e->bw;
+        Rect r = e->box[b];
         bool is_hot = (e->hovered_btn == b);
         bool is_press = (e->pressed_btn == b);
 
-        /* 2. Hover / Active rectangular button background */
+        /* 2. Hover / Active button background, exactly on the button's own box */
         if (is_hot || is_press) {
             if (b == 2) {
                 /* Windows 11 Close Red: #C42B1C hover, #B22719 active */
@@ -253,13 +278,13 @@ static void draw_entry(CsdDecorManager *mgr, CsdDecorEntry *e) {
                     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, is_press ? 0.05 : 0.08);
                 }
             }
-            cairo_rectangle(cr, bx, 0, bw, e->h);
+            rounded_rect(cr, r.x, r.y, r.w, r.h, e->round_hot ? 4.0 : 0.0);
             cairo_fill(cr);
         }
 
-        /* 3. Crisp 10x10 1px-stroke Windows 11 icon centered at (bx + e->bw/2, e->h/2) */
-        double icx = (double)bx + (double)e->bw * 0.5;
-        double icy = floor((double)e->h * 0.5);
+        /* 3. Crisp 10x10 1px-stroke Windows 11 icon centered in the box */
+        double icx = (double)r.x + (double)e->icon_w[b] * 0.5;
+        double icy = (double)r.y + floor((double)r.h * 0.5);
 
         if (b == 2 && (is_hot || is_press)) {
             cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, is_press ? 0.85 : 1.0);
@@ -333,10 +358,9 @@ static void draw_entry(CsdDecorManager *mgr, CsdDecorEntry *e) {
 
 static int hit_test_btn(const CsdDecorEntry *e, int lx, int ly) {
     if (lx < 0 || ly < 0 || lx >= e->w || ly >= e->h) return -1;
-    int step = e->bw + e->gap;
-    if (lx < e->bw) return 0;
-    if (lx >= step && lx < step + e->bw) return 1;
-    if (lx >= 2 * step) return 2;
+    for (int b = 0; b < 3; b++) {
+        if (rect_contains(e->box[b], lx, ly)) return b;
+    }
     return -1;
 }
 
@@ -499,16 +523,9 @@ static bool detect_native_button_strip(Display *dpy, Window client_win,
     return true;
 }
 
-static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
+static void sync_one_window(CsdDecorManager *mgr, const X11Atoms *atoms, const WindowInfo *info,
                             const AppConfig *cfg, Window active_win,
                             bool force_resample, bool debug) {
-    int s = cfg->dpi_scale < 1 ? 1 : cfg->dpi_scale;
-    int bw = info->applied_geom.button_width * s;
-    int bh = info->applied_geom.button_height * s;
-    int gap = info->applied_geom.button_gap * s;
-    int roff = info->applied_geom.right_offset * s;
-    int toff = info->applied_geom.top_offset * s;
-
     CsdDecorEntry *e = find_by_client(mgr, info->win);
     int depth = e ? e->depth : 0;
     Visual *visual = e ? e->visual : NULL;
@@ -525,67 +542,122 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
     }
 
     int inset_l = 0, inset_r = 0, inset_t = 0;
-    if (!info->is_maximized) {
-        if (info->has_gtk_frame) {
-            inset_l = info->gtk_frame.left;
-            inset_r = info->gtk_frame.right;
-            inset_t = info->gtk_frame.top;
-        } else if (depth == 32) {
-            detect_argb_insets(mgr->dpy, info->win, info->client_rect.w, info->client_rect.h,
-                               depth, &inset_l, &inset_r, &inset_t);
-        }
-    }
+    Rect boxes[3]; /* client-window coordinates */
+    int icon_w[3];
+    bool round_hot = false;
 
-    int det_bw = bw;
-    int det_roff = roff;
+    int det_bw = 0;
+    int det_roff = 0;
     bool det_has_left = false;
     int det_left_limit = 0;
     bool det_ok = false;
     int det_attempts = e ? e->detect_attempts : 0;
 
-    if (!e) {
-        det_attempts = 1;
-        det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
-                                            info->client_rect.h, inset_r, inset_t,
-                                            &det_bw, &det_roff,
-                                            &det_has_left, &det_left_limit);
-    } else if (e->has_detected_geom) {
-        det_ok = true;
-        det_bw = e->det_bw;
-        det_roff = e->det_roff;
-        det_has_left = e->det_has_left;
-        det_left_limit = e->det_left_limit;
-    } else if (force_resample && e->detect_attempts < 2 && e->child_win != None) {
-        e->detect_attempts++;
-        det_attempts = e->detect_attempts;
-        XUnmapWindow(mgr->dpy, e->child_win);
-        XSync(mgr->dpy, False);
-        det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
-                                            info->client_rect.h, inset_r, inset_t,
-                                            &det_bw, &det_roff,
-                                            &det_has_left, &det_left_limit);
-        XMapRaised(mgr->dpy, e->child_win);
-    }
+    if (info->overlay_exact) {
+        /* Measured boxes: paint exactly there and nowhere else */
+        inset_l = info->frame_rect.x - info->client_rect.x;
+        inset_t = info->frame_rect.y - info->client_rect.y;
+        inset_r = (info->client_rect.x + info->client_rect.w) - (info->frame_rect.x + info->frame_rect.w);
+        if (inset_l < 0) inset_l = 0;
+        if (inset_t < 0) inset_t = 0;
+        if (inset_r < 0) inset_r = 0;
+        if (!e && !discover_verify_overlay(info)) return;
+        for (int k = 0; k < 3; k++) {
+            boxes[k] = info->btn_rects[k];
+            boxes[k].x -= info->client_rect.x;
+            boxes[k].y -= info->client_rect.y;
+            icon_w[k] = boxes[k].w;
+        }
+        round_hot = (boxes[1].x - (boxes[0].x + boxes[0].w) >= 2);
+    } else {
+        /* Legacy path (discovery = false): geometry from [profile:*] / [custom_csd] */
+        int s = cfg->dpi_scale < 1 ? 1 : cfg->dpi_scale;
+        int bw = info->applied_geom.button_width * s;
+        int bh = info->applied_geom.button_height * s;
+        int gap = info->applied_geom.button_gap * s;
+        int roff = info->applied_geom.right_offset * s;
+        int toff = info->applied_geom.top_offset * s;
+        det_bw = bw;
+        det_roff = roff;
 
-    if (det_ok) {
-        if (!info->has_explicit_profile) {
-            bw = det_bw;
-            roff = det_roff;
-            gap = 0;
-        } else if (det_has_left && det_left_limit > 0) {
-            int cfg_ow = 3 * bw + 2 * gap + roff;
-            if (det_left_limit < cfg_ow) {
-                pack_ow_to_bw_roff(det_left_limit, &bw, &roff);
-                gap = 0;
+        if (!info->is_maximized) {
+            if (info->has_gtk_frame) {
+                inset_l = info->gtk_frame.left;
+                inset_r = info->gtk_frame.right;
+                inset_t = info->gtk_frame.top;
+            } else if (depth == 32) {
+                detect_argb_insets(mgr->dpy, info->win, info->client_rect.w, info->client_rect.h,
+                                   depth, &inset_l, &inset_r, &inset_t);
             }
         }
+
+        if (!e) {
+            det_attempts = 1;
+            det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
+                                                info->client_rect.h, inset_r, inset_t,
+                                                &det_bw, &det_roff,
+                                                &det_has_left, &det_left_limit);
+        } else if (e->has_detected_geom) {
+            det_ok = true;
+            det_bw = e->det_bw;
+            det_roff = e->det_roff;
+            det_has_left = e->det_has_left;
+            det_left_limit = e->det_left_limit;
+        } else if (force_resample && e->detect_attempts < 2 && e->child_win != None) {
+            e->detect_attempts++;
+            det_attempts = e->detect_attempts;
+            XUnmapWindow(mgr->dpy, e->child_win);
+            XSync(mgr->dpy, False);
+            det_ok = detect_native_button_strip(mgr->dpy, info->win, info->client_rect.w,
+                                                info->client_rect.h, inset_r, inset_t,
+                                                &det_bw, &det_roff,
+                                                &det_has_left, &det_left_limit);
+            XMapRaised(mgr->dpy, e->child_win);
+        }
+
+        if (det_ok) {
+            if (!info->has_explicit_profile) {
+                bw = det_bw;
+                roff = det_roff;
+                gap = 0;
+            } else if (det_has_left && det_left_limit > 0) {
+                int cfg_ow = 3 * bw + 2 * gap + roff;
+                if (det_left_limit < cfg_ow) {
+                    pack_ow_to_bw_roff(det_left_limit, &bw, &roff);
+                    gap = 0;
+                }
+            }
+        }
+
+        int lw = 3 * bw + 2 * gap + roff;
+        int lx = info->client_rect.w - inset_r - lw;
+        int ly = inset_t + toff;
+        boxes[0] = (Rect){lx, ly, bw, bh};
+        boxes[1] = (Rect){lx + bw + gap, ly, bw, bh};
+        boxes[2] = (Rect){lx + 2 * (bw + gap), ly, lw - 2 * (bw + gap), bh};
+        icon_w[0] = icon_w[1] = icon_w[2] = bw;
     }
 
-    int ow = 3 * bw + 2 * gap + roff;
-    int oh = bh;
-    int ox = info->client_rect.w - inset_r - ow;
-    int oy = inset_t + toff;
-    if (ox < 40 || ow <= 0 || oh <= 0) return;
+    /* The child window is the union of the three boxes */
+    int ox = boxes[0].x, oy = boxes[0].y;
+    int oright = boxes[0].x + boxes[0].w, obottom = boxes[0].y + boxes[0].h;
+    for (int k = 1; k < 3; k++) {
+        if (boxes[k].x < ox) ox = boxes[k].x;
+        if (boxes[k].y < oy) oy = boxes[k].y;
+        if (boxes[k].x + boxes[k].w > oright) oright = boxes[k].x + boxes[k].w;
+        if (boxes[k].y + boxes[k].h > obottom) obottom = boxes[k].y + boxes[k].h;
+    }
+    int ow = oright - ox;
+    int oh = obottom - oy;
+    if (ox < 40 || oy < 0 || ow <= 0 || oh <= 0 ||
+        oright > info->client_rect.w || obottom > info->client_rect.h) {
+        return;
+    }
+    for (int k = 0; k < 3; k++) {
+        boxes[k].x -= ox;
+        boxes[k].y -= oy;
+    }
+    bool touches_corner = (oright == info->client_rect.w - inset_r) && (oy == inset_t);
 
     if (!e) {
         e = alloc_entry(mgr);
@@ -604,11 +676,11 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
         e->y = oy;
         e->w = ow;
         e->h = oh;
-        e->bw = bw;
-        e->bh = bh;
-        e->gap = gap;
-        e->right_off = roff;
-        e->top_off = toff;
+        memcpy(e->box, boxes, sizeof(e->box));
+        memcpy(e->icon_w, icon_w, sizeof(e->icon_w));
+        e->exact = info->overlay_exact;
+        e->round_hot = round_hot;
+        e->touches_corner = touches_corner;
         e->has_detected_geom = det_ok;
         e->det_has_left = det_has_left;
         e->detect_attempts = det_attempts;
@@ -640,12 +712,17 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
             memset(e, 0, sizeof(*e));
             return;
         }
+        /* Lets `win11-snapd --probe-window` find and briefly hide the overlay */
+        unsigned long marker = 1;
+        XChangeProperty(mgr->dpy, e->child_win, atoms->win11_snap_overlay, XA_CARDINAL, 32,
+                        PropModeReplace, (unsigned char *)&marker, 1);
         XMapRaised(mgr->dpy, e->child_win);
         x11_select_window_events(mgr->dpy, info->win, StructureNotifyMask | PropertyChangeMask);
         draw_entry(mgr, e);
         if (debug) {
             fprintf(stderr,
-                    "[csd-decor] Attached Win11 buttons child=0x%lx to client=0x%lx ('%s') rect=(%d,%d,%d,%d) insets=(%d,%d,%d) max=%d\n",
+                    "[csd-decor] Attached Win11 buttons (%s) child=0x%lx to client=0x%lx ('%s') rect=(%d,%d,%d,%d) insets=(%d,%d,%d) max=%d\n",
+                    e->exact ? "measured" : "profile",
                     (unsigned long)e->child_win, (unsigned long)e->client_win, info->wm_class,
                     e->x, e->y, e->w, e->h, e->inset_l, e->inset_r, e->inset_t, (int)e->is_maximized);
         }
@@ -654,6 +731,7 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
 
     bool expanded_horz = (info->client_rect.w > e->client_w + 32);
     bool need_move = (e->x != ox || e->y != oy || e->w != ow || e->h != oh ||
+                      memcmp(e->box, boxes, sizeof(e->box)) != 0 ||
                       e->client_w != info->client_rect.w || e->client_h != info->client_rect.h ||
                       e->inset_l != inset_l || e->inset_r != inset_r || e->inset_t != inset_t ||
                       e->is_maximized != info->is_maximized);
@@ -669,11 +747,11 @@ static void sync_one_window(CsdDecorManager *mgr, const WindowInfo *info,
     e->y = oy;
     e->w = ow;
     e->h = oh;
-    e->bw = bw;
-    e->bh = bh;
-    e->gap = gap;
-    e->right_off = roff;
-    e->top_off = toff;
+    memcpy(e->box, boxes, sizeof(e->box));
+    memcpy(e->icon_w, icon_w, sizeof(e->icon_w));
+    e->exact = info->overlay_exact;
+    e->round_hot = round_hot;
+    e->touches_corner = touches_corner;
     if (det_ok && !e->has_detected_geom) {
         e->has_detected_geom = true;
         e->det_has_left = det_has_left;
@@ -727,7 +805,7 @@ void csd_decor_sync_all(CsdDecorManager *mgr, const X11Atoms *atoms,
         WindowInfo info;
         if (x11_read_window_info(mgr->dpy, mgr->root, atoms, cfg, list[i], &info) &&
             info.valid && info.wants_button_overlay) {
-            sync_one_window(mgr, &info, cfg, active_win, force_resample, debug);
+            sync_one_window(mgr, atoms, &info, cfg, active_win, force_resample, debug);
             for (int j = 0; j < MAX_CSD_DECORS; j++) {
                 if (mgr->entries[j].in_use && mgr->entries[j].client_win == list[i]) {
                     seen[j] = true;
@@ -751,6 +829,16 @@ bool csd_decor_is_our_child(const CsdDecorManager *mgr, Window w, Window *out_cl
         if (mgr->entries[i].in_use && mgr->entries[i].child_win == w) {
             if (out_client) *out_client = mgr->entries[i].client_win;
             return true;
+        }
+    }
+    return false;
+}
+
+bool csd_decor_point_on_overlay(const CsdDecorManager *mgr, Window client_win, int cx, int cy) {
+    for (int i = 0; i < MAX_CSD_DECORS; i++) {
+        const CsdDecorEntry *e = &mgr->entries[i];
+        if (e->in_use && e->client_win == client_win) {
+            return cx >= e->x && cx < e->x + e->w && cy >= e->y && cy < e->y + e->h;
         }
     }
     return false;
@@ -854,7 +942,7 @@ bool csd_decor_handle_event(CsdDecorManager *mgr, const X11Atoms *atoms,
                 WindowInfo info;
                 if (x11_read_window_info(mgr->dpy, mgr->root, atoms, cfg, ce->client_win, &info) &&
                     info.valid && info.wants_button_overlay) {
-                    sync_one_window(mgr, &info, cfg, active_win, true, false);
+                    sync_one_window(mgr, atoms, &info, cfg, active_win, true, false);
                 }
                 if (out_schedule_resync) *out_schedule_resync = true;
             }

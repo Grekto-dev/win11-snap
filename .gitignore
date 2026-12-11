@@ -4,3 +4,5 @@ __pycache__/
 ui/__pycache__/
 *.pyc
 docs/screenshots/
+win11-snapd-dev
+tests/test_discover
